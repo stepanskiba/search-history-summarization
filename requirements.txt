@@ -1,0 +1,6 @@
+#Python 3.10.11
+
+openai==3.65.0
+python-dotenv==1.2.4
+rank-bm25==0.2.2
+matplotlib==3.10.9
