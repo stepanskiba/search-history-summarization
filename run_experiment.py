@@ -30,7 +30,7 @@ METRICS = (
 SAVINGS_METRICS = ("total_tokens", "elapsed_seconds", "estimated_cost_usd")
 TRAJECTORIES = DATA_DIR / "trajectories.jsonl"
 # The current provider allows five requests per minute.
-REQUEST_PAUSE_SECONDS = 12.5
+REQUEST_PAUSE_SECONDS = 2.5
 SYSTEM_PROMPT = (
     "Answer questions using only evidence from the closed document collection. "
     "The user message contains a question and search history as JSON. "
@@ -219,12 +219,14 @@ def compare_trajectory(client, model, trajectory, summary_every, summary_first):
     return {
         "id": trajectory["id"],
         "question": trajectory["question"],
-        "hops": trajectory["hops"],
+        "dataset": trajectory.get("dataset", "musique"),
+        "hops": trajectory.get("hops"),
         "search_steps": len(trajectory["steps"]),
         "answers": trajectory["answers"],
         "supporting_ids": trajectory["supporting_ids"],
         "retrieved_supporting_ids": trajectory["retrieved_supporting_ids"],
         "trajectory_model": trajectory["model"],
+        "trajectory_retriever": trajectory.get("retriever", "bm25"),
         "model": model,
         "pricing": PRICING,
         "summary_every": summary_every,
@@ -278,7 +280,7 @@ def main():
         parser.error(f"{output} already exists. Choose a new --output path.")
     output.parent.mkdir(parents=True, exist_ok=True)
     print(f"Waiting {REQUEST_PAUSE_SECONDS:g} s before each API request", flush=True)
-    with OpenAI(timeout=60.0, max_retries=0) as client, output.open("x", encoding="utf-8") as stream:
+    with OpenAI(timeout=120.0, max_retries=0) as client, output.open("x", encoding="utf-8") as stream:
         if args.command == "record":
             rows = (
                 record_trajectory(client, model, index, documents, question, args.max_steps, args.top_k)

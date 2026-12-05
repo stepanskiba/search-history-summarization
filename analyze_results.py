@@ -1,6 +1,6 @@
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
@@ -79,6 +79,7 @@ def summarize(rows):
     )
     return {
         "model": rows[0]["model"],
+        "datasets": dict(Counter(row.get("dataset", "musique") for row in rows)),
         "summary_every": rows[0]["summary_every"],
         "pricing": rows[0]["pricing"],
         "questions": len(rows),
