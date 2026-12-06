@@ -6,19 +6,13 @@ from pathlib import Path
 from time import perf_counter, sleep
 
 from dotenv import load_dotenv
-from openai import OpenAI, RateLimitError
+from openai import APIError, OpenAI
 from rank_bm25 import BM25Okapi
 
 from prepare_data import DATA_DIR, read_jsonl
+from pricing import estimate_cost, pricing_for_model, reprice_calls
 
 
-# Reference rates. Replace these with your provider's rates for billing estimates.
-PRICING = {
-    "reference": "OpenAI gpt-4o-mini standard",
-    "input_usd_per_million": 0.15,
-    "cached_input_usd_per_million": 0.075,
-    "output_usd_per_million": 0.60,
-}
 METRICS = (
     "input_tokens",
     "cached_input_tokens",
@@ -67,11 +61,7 @@ def complete(client, model, task, context):
     output_tokens = usage.completion_tokens
     details = usage.prompt_tokens_details
     cached_tokens = (details.cached_tokens or 0) if details else 0
-    cost = (
-        (input_tokens - cached_tokens) * PRICING["input_usd_per_million"]
-        + cached_tokens * PRICING["cached_input_usd_per_million"]
-        + output_tokens * PRICING["output_usd_per_million"]
-    ) / 1_000_000
+    cost = estimate_cost(input_tokens, cached_tokens, output_tokens, pricing_for_model(model))
     content = response.choices[0].message.content if response.choices else None
     if not content or not content.strip():
         raise RuntimeError("The model returned no text.")
@@ -84,7 +74,7 @@ def complete(client, model, task, context):
         "output_tokens": output_tokens,
         "total_tokens": input_tokens + output_tokens,
         "elapsed_seconds": elapsed,
-        "estimated_cost_usd": round(cost, 12),
+        "estimated_cost_usd": cost,
     }
 
 
@@ -146,7 +136,7 @@ def record_trajectory(client, model, index, documents, question, max_steps, top_
     return {
         **question,
         "model": model,
-        "pricing": PRICING,
+        "pricing": pricing_for_model(model),
         "steps": steps,
         "retrieved_supporting_ids": sorted(seen_ids.intersection(question["supporting_ids"])),
         "record_calls": calls,
@@ -187,16 +177,10 @@ def replay_trajectory(client, model, trajectory, summary_every=None):
     }
 
 
-def compare_trajectory(client, model, trajectory, summary_every, summary_first):
-    intervals = {"full": None, "summary": summary_every}
-    order = ["summary", "full"] if summary_first else ["full", "summary"]
-    modes = {
-        mode: replay_trajectory(client, model, trajectory, intervals[mode])
-        for mode in order
-    }
-    full_checkpoints = modes["full"].pop("checkpoints")
-    summary_checkpoints = modes["summary"].pop("checkpoints")
-    first_summary = modes["summary"]["first_summary"]
+def compare_trajectory(trajectory, model, summary_every, full_run, summary_run):
+    full_checkpoints = full_run.pop("checkpoints")
+    summary_checkpoints = summary_run.pop("checkpoints")
+    first_summary = summary_run["first_summary"]
     break_even = dict.fromkeys(SAVINGS_METRICS)
     savings = []
     before_summary = None
@@ -228,13 +212,57 @@ def compare_trajectory(client, model, trajectory, summary_every, summary_first):
         "trajectory_model": trajectory["model"],
         "trajectory_retriever": trajectory.get("retriever", "bm25"),
         "model": model,
-        "pricing": PRICING,
+        "pricing": pricing_for_model(model),
         "summary_every": summary_every,
-        "run_order": order,
-        "modes": modes,
+        "replay_order": "summary-first",
+        "run_order": ["summary", "full"],
+        "modes": {"summary": summary_run, "full": full_run},
         "cumulative_savings": savings,
         "break_even_calls": break_even,
     }
+
+
+def validate_summary_block(path, model, trajectories, summary_every):
+    rows = list(read_jsonl(path))
+    if [row["id"] for row in rows] != [trajectory["id"] for trajectory in trajectories]:
+        raise ValueError("Expected one row per trajectory in the original order.")
+    for trajectory, row in zip(trajectories, rows, strict=True):
+        run = row["summary"]
+        steps = len(trajectory["steps"])
+        summary_steps = [call["after_search_steps"] for call in run["calls"] if call["kind"] == "summary"]
+        if len(run["checkpoints"]) != steps + 1 or summary_steps != list(range(summary_every, steps + 1, summary_every)):
+            raise ValueError(f"Saved summary for {row['id']} does not match the trajectory or interval.")
+        saved_models = {row["model"]} if "model" in row else {call["response_model"] for call in run["calls"]}
+        if saved_models != {model}:
+            raise ValueError(f"Saved summary for {row['id']} was measured with a different model.")
+
+
+def replay_summary_first(client, model, trajectories, summary_every, summary_path, reuse_summary):
+    if reuse_summary:
+        print(f"Using saved summary block from {summary_path}", flush=True)
+    else:
+        print(f"Summary block: {len(trajectories)} trajectories", flush=True)
+        with summary_path.open("x", encoding="utf-8") as stream:
+            for trajectory in trajectories:
+                run = replay_trajectory(client, model, trajectory, summary_every)
+                row = {"id": trajectory["id"], "model": model, "summary": run}
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                print(f"Saved summary mode for {row['id']} -> {summary_path}", flush=True)
+
+    print(f"Full-history block: {len(trajectories)} trajectories", flush=True)
+    for trajectory, row in zip(trajectories, read_jsonl(summary_path), strict=True):
+        summary_run = row["summary"]
+        if reuse_summary:
+            costs = reprice_calls(summary_run["calls"], pricing_for_model(model))
+            for step, checkpoint in enumerate(summary_run["checkpoints"]):
+                checkpoint["estimated_cost_usd"] = costs[step]
+            summary_run["totals"]["estimated_cost_usd"] = costs[len(trajectory["steps"])]
+        full_run = replay_trajectory(client, model, trajectory)
+        yield compare_trajectory(trajectory, model, summary_every, full_run, summary_run)
+
+    if not reuse_summary:
+        summary_path.unlink()
 
 
 def positive_int(value):
@@ -253,10 +281,11 @@ def main():
     record.add_argument("--limit", type=positive_int, default=5)
     record.add_argument("--max-steps", type=positive_int, default=8)
     record.add_argument("--top-k", type=positive_int, default=3)
-    replay = commands.add_parser("replay", help="Measure both modes on the saved trajectories")
+    replay = commands.add_parser("replay", help="Measure saved trajectories in summary-first blocks")
     replay.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
     replay.add_argument("--output", type=Path, default=DATA_DIR / "results.jsonl")
     replay.add_argument("--summary-every", type=positive_int, default=3)
+    replay.add_argument("--summary-input", type=Path, help="Reuse a complete saved summary block")
     args = parser.parse_args()
 
     load_dotenv(DATA_DIR.parent / ".env")
@@ -278,6 +307,16 @@ def main():
     output = args.output
     if output.exists():
         parser.error(f"{output} already exists. Choose a new --output path.")
+    summary_path = None
+    if args.command == "replay":
+        summary_path = args.summary_input or output.with_suffix(".summary.jsonl")
+        if args.summary_input is not None:
+            try:
+                validate_summary_block(summary_path, model, trajectories, args.summary_every)
+            except (OSError, KeyError, ValueError) as exc:
+                parser.error(f"Cannot reuse {summary_path}: {exc}")
+        elif summary_path.exists():
+            parser.error(f"{summary_path} already exists. Choose a new --output path.")
     output.parent.mkdir(parents=True, exist_ok=True)
     print(f"Waiting {REQUEST_PAUSE_SECONDS:g} s before each API request", flush=True)
     with OpenAI(timeout=120.0, max_retries=0) as client, output.open("x", encoding="utf-8") as stream:
@@ -287,17 +326,20 @@ def main():
                 for question in questions
             )
         else:
-            rows = (
-                compare_trajectory(client, model, trajectory, args.summary_every, summary_first=i % 2 == 1)
-                for i, trajectory in enumerate(trajectories)
+            rows = replay_summary_first(
+                client, model, trajectories, args.summary_every, summary_path,
+                reuse_summary=args.summary_input is not None,
             )
         try:
             for row in rows:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 stream.flush()
                 print(f"Saved {row['id']} -> {output}", flush=True)
-        except (RuntimeError, RateLimitError) as exc:
-            parser.exit(1, f"{exc}\nCompleted rows are saved in {output}\n")
+        except (RuntimeError, APIError) as exc:
+            message = f"{exc}\nCompleted rows are saved in {output}\n"
+            if summary_path is not None and summary_path.exists():
+                message += f"Summary block results are saved in {summary_path}\n"
+            parser.exit(1, message)
 
 
 if __name__ == "__main__":

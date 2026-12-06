@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 
 from prepare_data import DATA_DIR, read_jsonl
+from pricing import MODEL_PRICING, reprice_calls
 
 
 METRICS = (
@@ -27,6 +28,32 @@ PLOT_METRICS = {
     "estimated_cost_usd": ("Стоимость, центы США", 100),
 }
 MODES = ("full", "summary")
+
+
+def reprice_row(row, pricing):
+    metric = "estimated_cost_usd"
+    costs_by_mode = {}
+    for mode_name in MODES:
+        run = row["modes"][mode_name]
+        costs = reprice_calls(run["calls"], pricing)
+        run["totals"][metric] = costs[row["search_steps"]]
+        costs_by_mode[mode_name] = costs
+
+    row["pricing"] = pricing
+    row["break_even_calls"][metric] = None
+    before_summary = 0
+    for point in row["cumulative_savings"]:
+        step = point["after_search_steps"]
+        savings = round(costs_by_mode["full"][step] - costs_by_mode["summary"][step], 12)
+        point[metric] = savings
+        if "savings_since_first_summary" not in point:
+            before_summary = savings
+            continue
+
+        net_savings = round(savings - before_summary, 12)
+        point["savings_since_first_summary"][metric] = net_savings
+        if row["break_even_calls"][metric] is None and net_savings > 0:
+            row["break_even_calls"][metric] = point["calls_since_first_summary"]
 
 
 def compare_totals(rows):
@@ -127,7 +154,7 @@ def plot_break_even(axis, rows):
     axis.legend(loc="lower right", frameon=False, fontsize=9)
 
 
-def plot_results(rows, path):
+def plot_results(rows, path, pricing_model=None):
     by_call = defaultdict(list)
     for row in rows:
         for point in row["cumulative_savings"]:
@@ -135,8 +162,11 @@ def plot_results(rows, path):
                 by_call[point["calls_since_first_summary"]].append(point["savings_since_first_summary"])
 
     figure, axes = plt.subplots(2, 2, figsize=(11, 7.4), layout="constrained")
+    title = f"Экономия после первого резюме\nПарных прогонов — {len(rows)}, интервал сжатия — {rows[0]['summary_every']}"
+    if pricing_model:
+        title += f"\nМодель прогона: {rows[0]['model']}. Тариф: {pricing_model}"
     figure.suptitle(
-        f"Экономия после первого резюме\nПарных прогонов — {len(rows)}, интервал сжатия — {rows[0]['summary_every']}",
+        title,
         fontsize=15,
         fontweight="semibold",
     )
@@ -148,7 +178,8 @@ def plot_results(rows, path):
         axis.set_ylabel("Медианная экономия")
         axis.axhline(0, color="#5f6b73", linewidth=0.8)
         if steps:
-            axis.set_xticks(steps, [f"{step}\n(n={len(by_call[step])})" for step in steps])
+            axis.set_xticks(steps, [f"{step}\nn={len(by_call[step])}" for step in steps])
+            axis.tick_params(axis="x", labelsize=8)
             axis.plot(steps, values, marker="o", color="#087d78", linewidth=2, zorder=3)
         else:
             axis.text(0.5, 0.75, "В этом прогоне резюме не создавалось", ha="center", transform=axis.transAxes)
@@ -166,7 +197,14 @@ def plot_results(rows, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="?", type=Path, default=DATA_DIR / "results.jsonl")
-    parser.add_argument("--output-dir", type=Path, help="Defaults to <results_stem>_analysis")
+    parser.add_argument(
+        "--output-dir", type=Path,
+        help="Defaults to <results_stem>_analysis, with the pricing model appended when set",
+    )
+    parser.add_argument(
+        "--pricing-model", choices=tuple(MODEL_PRICING),
+        help="Recalculate costs using this model's rates and the saved token counts",
+    )
     args = parser.parse_args()
 
     results_path = args.results
@@ -179,13 +217,19 @@ def main():
     if any(row[key] != rows[0][key] for row in rows for key in ("model", "summary_every", "pricing")):
         parser.error("Use a separate input file for each model, summary interval, and pricing setting.")
 
+    suffix = "_analysis"
+    if args.pricing_model:
+        suffix += f"_{args.pricing_model}"
+        for row in rows:
+            reprice_row(row, MODEL_PRICING[args.pricing_model])
+
     stats = {"results_file": results_path.name, **summarize(rows)}
-    output_dir = args.output_dir or results_path.with_name(f"{results_path.stem}_analysis")
+    output_dir = args.output_dir or results_path.with_name(f"{results_path.stem}{suffix}")
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_path = output_dir / "summary.json"
     plot_path = output_dir / "comparison.png"
     summary_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    plot_results(rows, plot_path)
+    plot_results(rows, plot_path, args.pricing_model)
 
     print(f"Analyzed {results_path}")
     print(f"Paired questions: {stats['questions']} ({stats['questions_with_summary']} with summaries)")
