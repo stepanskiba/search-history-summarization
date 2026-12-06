@@ -25,9 +25,13 @@ METRICS = (
 PLOT_METRICS = {
     "total_tokens": ("Токены", 1),
     "elapsed_seconds": ("Время, с", 1),
-    "estimated_cost_usd": ("Стоимость, центы США", 100),
+    "estimated_cost_usd": ("Стоимость, центы", 100),
 }
 MODES = ("full", "summary")
+REPORT_METRICS = (
+    ("elapsed_seconds", "Время API, секунды", 1, 0),
+    ("estimated_cost_usd", "Расчётная стоимость, центы", 100, 2),
+)
 
 
 def reprice_row(row, pricing):
@@ -154,13 +158,17 @@ def plot_break_even(axis, rows):
     axis.legend(loc="lower right", frameon=False, fontsize=9)
 
 
-def plot_results(rows, path, pricing_model=None):
-    by_call = defaultdict(list)
+def group_savings(rows, step_key):
+    grouped = defaultdict(list)
     for row in rows:
         for point in row["cumulative_savings"]:
             if "savings_since_first_summary" in point:
-                by_call[point["calls_since_first_summary"]].append(point["savings_since_first_summary"])
+                grouped[point[step_key]].append(point["savings_since_first_summary"])
+    return grouped
 
+
+def plot_results(rows, path, pricing_model=None):
+    by_call = group_savings(rows, "calls_since_first_summary")
     figure, axes = plt.subplots(2, 2, figsize=(11, 7.4), layout="constrained")
     title = f"Экономия после первого резюме\nПарных прогонов — {len(rows)}, интервал сжатия — {rows[0]['summary_every']}"
     if pricing_model:
@@ -194,42 +202,105 @@ def plot_results(rows, path, pricing_model=None):
     plt.close(figure)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", nargs="?", type=Path, default=DATA_DIR / "results.jsonl")
-    parser.add_argument(
-        "--output-dir", type=Path,
-        help="Defaults to <results_stem>_analysis, with the pricing model appended when set",
-    )
-    parser.add_argument(
-        "--pricing-model", choices=tuple(MODEL_PRICING),
-        help="Recalculate costs using this model's rates and the saved token counts",
-    )
-    args = parser.parse_args()
-
-    results_path = args.results
-    try:
-        rows = list(read_jsonl(results_path))
-    except (OSError, ValueError) as exc:
-        parser.error(f"Cannot read {results_path}: {exc}")
+def load_results(path, pricing_model):
+    rows = list(read_jsonl(path))
     if not rows:
-        parser.error(f"No completed comparisons in {results_path}.")
+        raise ValueError(f"No completed comparisons in {path}.")
     if any(row[key] != rows[0][key] for row in rows for key in ("model", "summary_every", "pricing")):
-        parser.error("Use a separate input file for each model, summary interval, and pricing setting.")
-
-    suffix = "_analysis"
-    if args.pricing_model:
-        suffix += f"_{args.pricing_model}"
+        raise ValueError(f"Use a separate input file for each model, summary interval, and pricing setting: {path}.")
+    if pricing_model:
         for row in rows:
-            reprice_row(row, MODEL_PRICING[args.pricing_model])
+            reprice_row(row, MODEL_PRICING[pricing_model])
+    return rows
 
+
+def plot_report_tokens(runs, comparisons, path):
+    figure, (steps, savings) = plt.subplots(1, 2, figsize=(8.5, 3.6), layout="constrained")
+    interval = min(runs)
+    grouped = group_savings(runs[interval], "after_search_steps")
+    completed = sorted(step for step in grouped if interval <= step < 2 * interval)
+    values = [median(p["total_tokens"] for p in grouped[step]) / 1000 for step in completed]
+    steps.axhline(0, color="black", linewidth=0.8)
+    steps.plot(completed, values, marker="o", color="C0")
+    steps.set_title(f"Первое резюме после {interval} шагов")
+    steps.set_xlabel("Выполнено поисковых шагов")
+    steps.set_ylabel("Медианная экономия, тыс. токенов")
+    steps.set_xticks(completed)
+    steps.margins(x=0.08, y=0.15)
+
+    intervals = list(runs)
+    for position, key in enumerate(intervals):
+        percent = comparisons[key]["total_tokens"]["savings_percent"]
+        if percent is not None:
+            bars = savings.barh(position, percent, height=0.5, color="C0")
+            savings.bar_label(bars, labels=[f"{percent:.1f}".replace(".", ",")], padding=3)
+    savings.set_yticks(range(len(intervals)), [str(key) for key in intervals])
+    savings.invert_yaxis()
+    savings.set_title("Экономия за весь прогон")
+    savings.set_ylabel("Интервал суммаризации, шаги")
+    savings.set_xlabel("Экономия токенов, %")
+    savings.axvline(0, color="black", linewidth=0.8)
+    savings.margins(x=0.18)
+    figure.savefig(path, dpi=270)
+    plt.close(figure)
+
+
+def plot_report_time_and_cost(interval, count, comparison, maxima, path):
+    figure, axes = plt.subplots(1, 2, figsize=(7.8, 3.6), layout="constrained")
+    figure.suptitle(f"Интервал суммаризации {interval} (число задач: {count})")
+    for axis, (metric, label, scale, decimals) in zip(axes, REPORT_METRICS, strict=True):
+        values = [comparison[metric][f"{mode}_total"] * scale for mode in MODES]
+        bars = axis.bar(["Полная история", "С резюме"], values, width=0.55, color=["C0", "C1"])
+        labels = [f"{value:.{decimals}f}" for value in values]
+        savings_percent = comparison[metric]["savings_percent"]
+        if savings_percent is not None:
+            labels[1] += f" ({-savings_percent:+.1f} %)"
+        axis.bar_label(bars, labels=[label.replace(".", ",") for label in labels], padding=3)
+        axis.set_ylabel(label)
+        axis.set_ylim(0, (maxima[metric] * scale or 1) * 1.16)
+        axis.yaxis.set_major_locator(MaxNLocator(nbins=5))
+    figure.savefig(path, dpi=270)
+    plt.close(figure)
+
+
+def write_report_figures(paths, output_dir, pricing_model):
+    runs = {}
+    reference = None
+    for path in paths:
+        rows = load_results(path, pricing_model)
+        interval = rows[0]["summary_every"]
+        if interval in runs:
+            raise ValueError(f"Expected a distinct interval per file: {path}.")
+        ids = {row["id"] for row in rows}
+        run_signature = (ids, rows[0]["model"], rows[0]["pricing"])
+        if reference is None:
+            reference = run_signature
+        if run_signature != reference or len(ids) != len(rows):
+            raise ValueError(f"Expected the same trajectories, model, and tariff for all figures: {path}.")
+        runs[interval] = rows
+
+    runs = dict(sorted(runs.items()))
+    if any(not any(row["modes"]["summary"]["first_summary"] for row in rows) for rows in runs.values()):
+        raise ValueError("Expected at least one trajectory with a summary at each interval.")
+    comparisons = {interval: compare_totals(rows) for interval, rows in runs.items()}
+    maxima = {
+        metric: max(stats[metric][f"{mode}_total"] for stats in comparisons.values() for mode in MODES)
+        for metric, _, _, _ in REPORT_METRICS
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    plot_report_tokens(runs, comparisons, output_dir / "tokens.png")
+    for interval, stats in comparisons.items():
+        plot_report_time_and_cost(interval, len(runs[interval]), stats, maxima, output_dir / f"time_and_cost_every{interval}.png")
+    print(f"Saved {len(runs) + 1} report figures in {output_dir}")
+
+
+def write_analysis(results_path, rows, output_dir, pricing_model):
     stats = {"results_file": results_path.name, **summarize(rows)}
-    output_dir = args.output_dir or results_path.with_name(f"{results_path.stem}{suffix}")
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_path = output_dir / "summary.json"
     plot_path = output_dir / "comparison.png"
     summary_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    plot_results(rows, plot_path, args.pricing_model)
+    plot_results(rows, plot_path, pricing_model)
 
     print(f"Analyzed {results_path}")
     print(f"Paired questions: {stats['questions']} ({stats['questions_with_summary']} with summaries)")
@@ -243,6 +314,37 @@ def main():
     exact = stats["answer_exact_matches"]
     print(f"Exact answers: full={exact['full']}/{stats['questions']}, summary={exact['summary']}/{stats['questions']}")
     print(f"Saved {summary_path} and {plot_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", nargs="*", type=Path, help="Results JSONL (one file per interval with --report)")
+    parser.add_argument("--report", action="store_true", help="Draw the combined token figure and per-interval report figures")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--pricing-model", choices=tuple(MODEL_PRICING),
+        help="Recalculate costs using this model's rates and the saved token counts",
+    )
+    args = parser.parse_args()
+    paths = args.results or [DATA_DIR / "results.jsonl"]
+    if args.report:
+        output_dir = args.output_dir or paths[0].parent / "report_figures"
+        try:
+            write_report_figures(paths, output_dir, args.pricing_model)
+        except (OSError, KeyError, ValueError) as exc:
+            parser.error(str(exc))
+        return
+
+    if len(paths) != 1:
+        parser.error("Pass a single results file or use --report for multiple intervals.")
+    results_path = paths[0]
+    try:
+        rows = load_results(results_path, args.pricing_model)
+    except (OSError, KeyError, ValueError) as exc:
+        parser.error(f"Cannot analyze {results_path}: {exc}")
+    suffix = f"_analysis_{args.pricing_model}" if args.pricing_model else "_analysis"
+    output_dir = args.output_dir or results_path.with_name(f"{results_path.stem}{suffix}")
+    write_analysis(results_path, rows, output_dir, args.pricing_model)
 
 
 if __name__ == "__main__":
