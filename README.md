@@ -19,13 +19,15 @@ python -m pip install -r requirements.txt
 ```env
 OPENAI_API_KEY=
 OPENAI_MODEL=
-# OPENAI_BASE_URL=https://...
+OPENAI_BASE_URL=
 ```
 
 ## Запуск
 
+Выполняйте команды из корня проекта.
+
 ```bash
-python run_browsecomp_batch.py --limit 30
+python src/run_browsecomp_batch.py --limit 30
 ```
 
 Скрипт загружает 30 траекторий и сохраняет результаты и графики в `data/browsecomp_batch_.../`.
@@ -33,15 +35,16 @@ python run_browsecomp_batch.py --limit 30
 В `data/report_results/` лежат результаты 30 задач для каждого интервала. В них сохранены измерения и отметки точных совпадений, а тексты вопросов, ответов и резюме удалены. Построить графики отчёта можно без API-ключа.
 
 ```bash
-python analyze_results.py data/report_results/results_every4.jsonl data/report_results/results_every6.jsonl data/report_results/results_every8.jsonl --report --pricing-model gpt-6-luna
+python src/analyze_results.py data/report_results/results_every4.jsonl data/report_results/results_every6.jsonl data/report_results/results_every8.jsonl --report --pricing-model gpt-6-luna
 ```
 
 ## Структура
 
 ```text
-prepare_browsecomp.py    # загрузка записанных траекторий BrowseComp-Plus
-run_experiment.py        # воспроизведение траекторий в обоих режимах
-run_browsecomp_batch.py  # запуск сравнения для интервалов 4, 6 и 8
-analyze_results.py       # подсчёт метрик и построение графиков
-pricing.py              # расчёт стоимости по токенам
+src/prepare_browsecomp.py    # загрузка записанных траекторий BrowseComp-Plus
+src/prepare_data.py          # подготовка набора MuSiQue
+src/run_experiment.py        # воспроизведение траекторий в обоих режимах
+src/run_browsecomp_batch.py  # запуск сравнения для интервалов 4, 6 и 8
+src/analyze_results.py       # подсчёт метрик и построение графиков
+src/pricing.py               # расчёт стоимости по токенам
 ```

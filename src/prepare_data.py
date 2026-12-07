@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 SOURCE_NAME = "musique_ans_v1.0_dev.jsonl"
 SOURCE_URL = f"https://huggingface.co/datasets/bdsaglam/musique/resolve/main/{SOURCE_NAME}"
 

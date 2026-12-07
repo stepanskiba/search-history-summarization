@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime
+from pathlib import Path
 from time import sleep
 
 from prepare_data import DATA_DIR, read_jsonl
@@ -23,7 +24,8 @@ def log_message(log, message):
 
 
 def run_script(log, script, *args):
-    command = [sys.executable, "-u", str(DATA_DIR.parent / script), *map(str, args)]
+    script_path = Path(__file__).resolve().with_name(script)
+    command = [sys.executable, "-u", str(script_path), *map(str, args)]
     log_message(log, f"[{datetime.now():%H:%M:%S}] {script} {' '.join(map(str, args))}")
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     lines = []
