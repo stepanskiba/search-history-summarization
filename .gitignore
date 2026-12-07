@@ -1,5 +1,9 @@
+old_report
 .venv
 .env
 __pycache__
-data
+/data/*
+!/data/report_results/
+/data/report_results/*
+!/data/report_results/results_every[468].jsonl
 *.docx

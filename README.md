@@ -30,10 +30,10 @@ python run_browsecomp_batch.py --limit 30
 
 Скрипт загружает 30 траекторий и сохраняет результаты и графики в `data/browsecomp_batch_.../`.
 
-Для построения графиков отчёта укажите три файла из одной серии. Флаг `--pricing-model gpt-6-luna` пересчитывает стоимость по сохранённым токенам. Замените `ПАПКА` на путь к папке с результатами.
+В `data/report_results/` лежат результаты 30 задач для каждого интервала. В них сохранены измерения и отметки точных совпадений, а тексты вопросов, ответов и резюме удалены. Построить графики отчёта можно без API-ключа.
 
 ```bash
-python analyze_results.py ПАПКА/results_every4.jsonl ПАПКА/results_every6.jsonl ПАПКА/results_every8.jsonl --report --pricing-model gpt-6-luna
+python analyze_results.py data/report_results/results_every4.jsonl data/report_results/results_every6.jsonl data/report_results/results_every8.jsonl --report --pricing-model gpt-6-luna
 ```
 
 ## Структура
